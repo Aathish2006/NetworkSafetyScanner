@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""
+Network Safety Scorer (heuristic) -> score 1..100
+- Defensive tool (NO active scanning). You provide posture inputs.
+- Paste into any Python3 online compiler and run.
+- Choose interactive mode or provide a JSON file path when prompted.
+
+Author: ChatGPT
+"""
+
+import json
+import math
+
+# ---------- Config: questions and weights ----------
+# Each metric returns a 0..1 risk value (1 = worst). We invert to "safety contribution" internally.
+METRICS = [
+    {
+        "key": "external_open_ports",
+        "question": "Number of externally reachable open ports (0-65535) [enter integer]",
+        "weight": 0.12,
+        "type": "int",
+        "desc": "More external open ports increase exposure."
+    },
+    {
+        "key": "exposed_ssh_or_rdp",
+        "question": "Is SSH or RDP exposed to the internet? (yes/no)",
+        "weight": 0.12,
+        "type": "bool",
+        "desc": "Direct remote access exposed publicly increases risk."
+    },
+    {
+        "key": "unpatched_hosts_percent",
+        "question": "Percent of hosts known to be unpatched (0-100)",
+        "weight": 0.12,
+        "type": "float",
+        "desc": "Higher percent = greater vulnerability."
+    },
+    {
+        "key": "public_cloud_misconfig",
+        "question": "Any known public cloud misconfigurations (S3 buckets, open DBs)? (yes/no)",
+        "weight": 0.10,
+        "type": "bool",
+        "desc": "Misconfigurations leak data / expose services."
+    },
+    {
+        "key": "multi_factor_auth",
+        "question": "Is Multi-Factor Authentication (MFA) enforced for admins? (yes/no)",
+        "weight": 0.10,
+        "type": "bool",
+        "desc": "MFA significantly reduces account takeover risk."
+    },
+    {
+        "key": "privileged_account_count",
+        "question": "Number of privileged (admin) accounts actively used [integer]",
+        "weight": 0.06,
+        "type": "int",
+        "desc": "More privileged accounts increases attack surface."
+    },
+    {
+        "key": "network_segmentation",
+        "question": "Is network segmentation implemented? (none/partial/full)",
+        "weight": 0.08,
+        "type": "choice",
+        "choices": ["none", "partial", "full"],
+        "desc": "Segmentation limits lateral movement."
+    },
+    {
+        "key": "firewall_waf",
+        "question": "Are firewalls/WAFs in place for perimeter and public apps? (none/partial/full)",
+        "weight": 0.08,
+        "type": "choice",
+        "choices": ["none", "partial", "full"],
+        "desc": "Perimeter controls reduce exposure."
+    },
+    {
+        "key": "intrusion_detection",
+        "question": "Is IDS/IPS or EDR deployed and monitored? (none/partial/full)",
+        "weight": 0.07,
+        "type": "choice",
+        "choices": ["none", "partial", "full"],
+        "desc": "Detection reduces dwell time."
+    },
+    {
+        "key": "backup_and_recovery",
+        "question": "Are backups performed and tested regularly? (none/partial/full)",
+        "weight": 0.05,
+        "type": "choice",
+        "choices": ["none", "partial", "full"],
+        "desc": "Backups mitigate ransomware/data loss impact."
+    },
+    {
+        "key": "password_policy_strength",
+        "question": "Rate password policy strength (weak/ok/strong)",
+        "weight": 0.05,
+        "type": "choice",
+        "choices": ["weak", "ok", "strong"],
+        "desc": "Strong policies reduce credential compromise risk."
+    }
+]
+
+# ---------- Helper conversions (map inputs to 0..1 risk) ----------
+def risk_from_open_ports(n):
+    # 0 ports -> 0 risk, >=100 -> high risk
+    try:
+        n = int(n)
+    except:
+        return 0.5
+    return min(1.0, max(0.0, (n - 0) / 100.0))
+
+def risk_from_bool_yes_no(val):
+    return 1.0 if str(val).strip().lower() in ("yes","y","true","1") else 0.0
+
+def risk_from_unpatched_percent(p):
+    try:
+        p = float(p)
+    except:
+        return 0.5
+    return min(1.0, max(0.0, p / 100.0))
+
+def risk_from_privileged_count(c):
+    try:
+        c = int(c)
+    except:
+        return 1.0
+    # 0-2 -> low risk, 3-10 moderate, >10 high
+    if c <= 2:
+        return 0.0
+    if c <= 10:
+        return (c - 2) / 20.0  # maps to 0..0.4
+    return 0.9
+
+def risk_from_choice(val, choices_map):
+    val = str(val).strip().lower()
+    return choices_map.get(val, 0.5)
+
+# mapping for choice fields: return risk 0..1 (higher = worse)
+CHOICE_RISK_MAPS = {
+    "network_segmentation": {"none": 1.0, "partial": 0.4, "full": 0.0},
+    "firewall_waf": {"none": 1.0, "partial": 0.4, "full": 0.0},
+    "intrusion_detection": {"none": 1.0, "partial": 0.4, "full": 0.0},
+    "backup_and_recovery": {"none": 1.0, "partial": 0.4, "full": 0.0},
+    "password_policy_strength": {"weak": 1.0, "ok": 0.5, "strong": 0.0}
+}
+
+# ---------- Core scoring ----------
+def compute_metric_risk(key, raw_value):
+    if key == "external_open_ports":
+        return risk_from_open_ports(raw_value)
+    if key == "exposed_ssh_or_rdp":
+        return risk_from_bool_yes_no(raw_value)
+    if key == "unpatched_hosts_percent":
+        return risk_from_unpatched_percent(raw_value)
+    if key == "public_cloud_misconfig":
+        return risk_from_bool_yes_no(raw_value)
+    if key == "multi_factor_auth":
+        # MFA yes -> low risk, no -> high risk
+        return 0.0 if str(raw_value).strip().lower() in ("yes","y","true","1") else 1.0
+    if key == "privileged_account_count":
+        return risk_from_privileged_count(raw_value)
+    if key in CHOICE_RISK_MAPS:
+        return risk_from_choice(raw_value, CHOICE_RISK_MAPS[key])
+    # fallback
+    return 0.5
+
+def compute_score(responses):
+    # combined "safety" = sum( (1 - risk) * weight )
+    safety_sum = 0.0
+    breakdown = {}
+    for m in METRICS:
+        key = m["key"]
+        raw = responses.get(key, "")
+        risk = compute_metric_risk(key, raw)
+        contrib = (1.0 - risk) * m["weight"]  # safety contribution
+        safety_sum += contrib
+        breakdown[key] = {
+            "raw": raw,
+            "risk_0_1": round(risk, 3),
+            "weight": m["weight"],
+            "safety_contribution": round(contrib, 4)
+        }
+    # normalize: weights sum should be ~1.0; compute final safety 0..1
+    total_weight = sum(m["weight"] for m in METRICS)
+    safety_norm = safety_sum / total_weight
+    # map to 1..100 (1=very unsafe, 100=very safe)
+    score_1_100 = int(round(1 + safety_norm * 99))
+    score_1_100 = max(1, min(100, score_1_100))
+    return {
+        "score": score_1_100,
+        "safety_0_1": round(safety_norm, 3),
+        "breakdown": breakdown
+    }
+
+# ---------- Remediation hints ----------
+REMEDIATE_HINTS = {
+    "external_open_ports": "Reduce externally reachable ports; use jump hosts, VPNs and port-forwarding only when necessary.",
+    "exposed_ssh_or_rdp": "Avoid exposing SSH/RDP directly; require VPN or bastion host and enable rate-limiting and MFA.",
+    "unpatched_hosts_percent": "Prioritize patching for internet-facing systems and known CVEs; adopt automated patch management.",
+    "public_cloud_misconfig": "Audit cloud storage and DB configurations; enforce least privilege and automated drift detection.",
+    "multi_factor_auth": "Enforce MFA for all privileged accounts and remote access.",
+    "privileged_account_count": "Remove unused admin accounts, apply least privilege and use ephemeral/just-in-time access.",
+    "network_segmentation": "Segment networks (production, dev, user) to limit lateral movement.",
+    "firewall_waf": "Deploy or improve perimeter firewalls/WAF rules; restrict ingress to required services.",
+    "intrusion_detection": "Deploy and monitor EDR/IDS/IPS; tune rules and retain logs for investigation.",
+    "backup_and_recovery": "Implement regular, tested backups with offsite copies and immutable snapshots where possible.",
+    "password_policy_strength": "Enforce strong password rules and password managers; prefer passkeys and MFA."
+}
+
+def suggest_remediations(breakdown):
+    # suggest top 3 worst contributors (highest risk)
+    risks = []
+    for k, v in breakdown.items():
+        risks.append((k, v["risk_0_1"]))
+    risks.sort(key=lambda x: x[1], reverse=True)
+    suggestions = []
+    for k, risk in risks[:3]:
+        hint = REMEDIATE_HINTS.get(k, "")
+        suggestions.append({
+            "metric": k,
+            "risk": risk,
+            "suggestion": hint
+        })
+    return suggestions
+
+# ---------- IO: interactive or JSON ----------
+def interactive_collect():
+    print("Network Safety Scorer — interactive questionnaire\n(Defensive only: you are providing posture inputs; no scanning is performed.)\n")
+    responses = {}
+    for m in METRICS:
+        while True:
+            q = m["question"] + " : "
+            val = input(q).strip()
+            if val == "":
+                # allow blank -> use sensible default
+                val = ""
+            # basic validation by type
+            t = m.get("type")
+            if t == "int":
+                try:
+                    if val == "": val = 0
+                    int(val)
+                    break
+                except:
+                    print("Please enter an integer.")
+            elif t == "float":
+                try:
+                    if val == "": val = 0.0
+                    float(val)
+                    break
+                except:
+                    print("Please enter a number (0-100).")
+            elif t == "bool":
+                if val.lower() in ("yes","no","y","n","true","false","1","0",""):
+                    if val == "": val = "no"
+                    break
+                else:
+                    print("Please answer yes or no.")
+            elif t == "choice":
+                choices = m.get("choices", [])
+                if val == "":
+                    val = choices[0]
+                    break
+                if val.lower() in [c.lower() for c in choices]:
+                    break
+                else:
+                    print("Please enter one of:", "/".join(choices))
+            else:
+                break
+        responses[m["key"]] = val
+    return responses
+
+def load_json(path):
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+            return data
+    except Exception as e:
+        print("Failed to read JSON:", e)
+        return {}
+
+def pretty_print_result(res, responses):
+    print("\n--- Network Safety Report ---")
+    print("Score (1 = very unsafe, 100 = very safe):", res["score"])
+    print("Normalized safety (0..1):", res["safety_0_1"])
+    print("\nBreakdown (metric : risk 0..1, weight, safety contribution):")
+    for k, v in res["breakdown"].items():
+        print(f" - {k:25s}: risk={v['risk_0_1']:<5} weight={v['weight']:<5} contrib={v['safety_contribution']:<6} input={responses.get(k)}")
+    rem = suggest_remediations(res["breakdown"])
+    print("\nTop recommended remediations:")
+    for r in rem:
+        print(f" * {r['metric']}: risk {r['risk']} -> {r['suggestion']}")
+    print("\nNotes:")
+    print(" - This is a heuristic triage tool for awareness and prioritization.")
+    print(" - For operational assessment, combine this with vulnerability scans, penetration tests, and log analysis.")
+    print("-------------------------------\n")
+
+# ---------- Main ----------
+if _name_ == "_main_":
+    print("Network Safety Scorer v1.0\n")
+    mode = input("Choose mode: (1) interactive questionnaire, (2) load JSON file -> enter 1 or 2: ").strip()
+    if mode == "2":
+        path = input("Path to JSON file: ").strip()
+        responses = load_json(path)
+        if not responses:
+            print("Falling back to interactive mode.")
+            responses = interactive_collect()
+    else:
+        responses = interactive_collect()
+
+    result = compute_score(responses)
+    pretty_print_result(result, responses)
+
+    # offer sample export
+    save = input("Save result to JSON file? (yes/no): ").strip().lower()
+    if save in ("yes","y"):
+        out = {
+            "responses": responses,
+            "result": result
+        }
+        fname = input("Enter output filename (e.g., report.json): ").strip() or "network_safety_report.json"
+        try:
+            with open(fname, "w") as f:
+                json.dump(out, f, indent=2)
+            print("Saved to", fname)
+        except Exception as e:
+            print("Failed to save:", e)
